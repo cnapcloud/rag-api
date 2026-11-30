@@ -375,3 +375,42 @@ def test_httpx_call_without_parent_is_dropped(httpx_traced, echo_server):
     httpx.post(url)
 
     assert exporter.get_finished_spans() == ()
+
+
+# ──────────────────────────────────────────────
+# retriever.query — trace context must reach the worker threads
+# ──────────────────────────────────────────────
+
+
+def test_retriever_query_keeps_trace_context_in_worker_threads(monkeypatch):
+    """Embedding / per-KB search run in threads; the active span must still be current there.
+
+    loop.run_in_executor drops contextvars, which orphaned the embedding HTTP call from the
+    mcp/tools/search trace (it became its own trace in Langfuse).
+    """
+    from rag_api.query import retriever
+
+    provider = TracerProvider()
+    seen: dict[str, int] = {}
+
+    def fake_embed(_q):
+        seen["embed"] = otel_trace.get_current_span().get_span_context().trace_id
+        return [0.0]
+
+    def fake_query_kb(kb_id, *_a, **_k):
+        seen[kb_id] = otel_trace.get_current_span().get_span_context().trace_id
+        return []
+
+    monkeypatch.setattr(retriever, "_embed_query", fake_embed)
+    monkeypatch.setattr(retriever, "_query_kb", fake_query_kb)
+    monkeypatch.setattr(retriever, "_filter_orphaned_chunks", lambda r: r)
+
+    async def run() -> int:
+        with provider.get_tracer("t").start_as_current_span("mcp/tools/search") as parent:
+            await retriever.query("q", ["kb1", "kb2"], rerank_enabled=False)
+            return parent.get_span_context().trace_id
+
+    expected = asyncio.run(run())
+    assert seen["embed"] == expected
+    assert seen["kb1"] == expected
+    assert seen["kb2"] == expected
