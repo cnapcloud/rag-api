@@ -28,6 +28,51 @@ class OtelContextFilter(logging.Filter):
         return True
 
 
+def _build_sampler():
+    """ParentBased(ALWAYS_ON) that additionally drops parentless CLIENT spans.
+
+    httpx auto-instrumentation creates a CLIENT span per outbound call. Inside a request
+    (REST / MCP tool) it has a parent, so it nests under it. Outside one (ingestion workers,
+    startup warm-up) it would become its own root trace in Langfuse -- pure noise -- so those
+    are dropped. Every other span kind keeps the default behaviour.
+    """
+    from opentelemetry import trace
+    from opentelemetry.sdk.trace.sampling import (
+        ALWAYS_ON,
+        Decision,
+        ParentBased,
+        Sampler,
+        SamplingResult,
+    )
+
+    class _DropOrphanClientSpans(Sampler):
+        def __init__(self) -> None:
+            self._delegate = ParentBased(ALWAYS_ON)
+
+        def should_sample(  # type: ignore[no-untyped-def]
+            self,
+            parent_context,
+            trace_id,
+            name,
+            kind=None,
+            attributes=None,
+            links=None,
+            trace_state=None,
+        ):
+            if kind == trace.SpanKind.CLIENT:
+                parent = trace.get_current_span(parent_context).get_span_context()
+                if not parent.is_valid:
+                    return SamplingResult(Decision.DROP)
+            return self._delegate.should_sample(
+                parent_context, trace_id, name, kind, attributes, links, trace_state
+            )
+
+        def get_description(self) -> str:
+            return "ParentBased(ALWAYS_ON) + drop parentless CLIENT spans"
+
+    return _DropOrphanClientSpans()
+
+
 def init_tracing() -> None:
     from rag_api.config.settings import get_settings
 
@@ -37,6 +82,7 @@ def init_tracing() -> None:
 
     from opentelemetry import trace
     from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+    from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
     from opentelemetry.propagate import set_global_textmap
     from opentelemetry.sdk.resources import Resource
     from opentelemetry.sdk.trace import TracerProvider
@@ -51,10 +97,13 @@ def init_tracing() -> None:
         headers={"Authorization": f"Basic {credentials}"},
     )
     resource = Resource.create({"service.name": cfg.service_name})
-    provider = TracerProvider(resource=resource)
+    provider = TracerProvider(resource=resource, sampler=_build_sampler())
     provider.add_span_processor(BatchSpanProcessor(exporter))
     trace.set_tracer_provider(provider)
     set_global_textmap(TraceContextTextMapPropagator())
+    # Outbound httpx calls (embedding / rerank / LLM via LiteLLM) become child spans of the
+    # active span and carry a `traceparent` header, so downstream services can join the trace.
+    HTTPXClientInstrumentor().instrument(tracer_provider=provider)
     logger.info(
         "Tracing initialized OK: service=%s endpoint=%s/api/public/otel/v1/traces",
         cfg.service_name,

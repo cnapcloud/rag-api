@@ -37,6 +37,7 @@ def otel_provider(monkeypatch):
 # _extract_traceparent
 # ──────────────────────────────────────────────
 
+
 def test_extract_traceparent_none_ctx():
     assert _extract_traceparent(None) is None
 
@@ -82,6 +83,7 @@ def test_extract_traceparent_meta_pydantic_model_with_extra():
 # ──────────────────────────────────────────────
 # tool_span
 # ──────────────────────────────────────────────
+
 
 def test_tool_span_creates_span_with_name(otel_provider):
     with tool_span("search", None):
@@ -157,6 +159,7 @@ def test_tool_span_safe_with_noop_provider(monkeypatch):
 # current span before the route handler runs. rest_span attaches attributes to that same
 # span rather than creating a child — these tests simulate that by starting a span before
 # calling the decorated handler, then asserting on that same (sole) finished span.
+
 
 def _run_under_http_span(tracer_name: str, span_name: str, coro):
     tracer = otel_trace.get_tracer(tracer_name)
@@ -284,6 +287,7 @@ def test_rest_span_safe_with_noop_provider(monkeypatch):
 # set_redacted_input
 # ──────────────────────────────────────────────
 
+
 def test_set_redacted_input_overrides_rest_span_input(otel_provider):
     @rest_span
     async def create_connector(body: dict):
@@ -299,3 +303,75 @@ def test_set_redacted_input_overrides_rest_span_input(otel_provider):
     attrs = otel_provider.get_finished_spans()[0].attributes
     assert "super-secret" not in attrs["input.value"]
     assert '"api_key": "***"' in attrs["input.value"]
+
+
+# ──────────────────────────────────────────────
+# init_tracing — httpx propagation / orphan-client-span sampler
+# ──────────────────────────────────────────────
+
+
+@pytest.fixture()
+def httpx_traced():
+    """TracerProvider with the production sampler + httpx instrumentation, in-memory export."""
+    from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
+
+    from rag_api.tracing.setup import _build_sampler
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider(sampler=_build_sampler())
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    HTTPXClientInstrumentor().instrument(tracer_provider=provider)
+    yield provider, exporter
+    HTTPXClientInstrumentor().uninstrument()
+
+
+@pytest.fixture()
+def echo_server():
+    """Real local HTTP server (httpx instrumentation only wraps the real HTTPTransport)."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    seen: list = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            seen.append(self.headers.get("traceparent"))
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}/v1/rerank", seen
+    server.shutdown()
+
+
+def test_httpx_call_inside_span_is_child_and_propagates_traceparent(httpx_traced, echo_server):
+    import httpx
+
+    provider, exporter = httpx_traced
+    url, seen = echo_server
+    tracer = provider.get_tracer("t")
+    with tracer.start_as_current_span("mcp/tools/search") as parent:
+        httpx.post(url)
+
+    spans = {s.name: s for s in exporter.get_finished_spans()}
+    client_span = next(s for n, s in spans.items() if n != "mcp/tools/search")
+    assert client_span.parent.span_id == parent.get_span_context().span_id
+    assert client_span.context.trace_id == parent.get_span_context().trace_id
+    assert seen[0] is not None
+    assert seen[0].split("-")[1] == format(parent.get_span_context().trace_id, "032x")
+
+
+def test_httpx_call_without_parent_is_dropped(httpx_traced, echo_server):
+    import httpx
+
+    _, exporter = httpx_traced
+    url, _seen = echo_server
+    httpx.post(url)
+
+    assert exporter.get_finished_spans() == ()
