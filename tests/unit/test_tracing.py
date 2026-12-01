@@ -315,12 +315,14 @@ def httpx_traced():
     """TracerProvider with the production sampler + httpx instrumentation, in-memory export."""
     from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
 
-    from rag_api.tracing.setup import _build_sampler
+    from rag_api.tracing.setup import _build_sampler, _name_http_span
 
     exporter = InMemorySpanExporter()
     provider = TracerProvider(sampler=_build_sampler())
     provider.add_span_processor(SimpleSpanProcessor(exporter))
-    HTTPXClientInstrumentor().instrument(tracer_provider=provider)
+    HTTPXClientInstrumentor().instrument(
+        tracer_provider=provider, request_hook=_name_http_span, async_request_hook=_name_http_span
+    )
     yield provider, exporter
     HTTPXClientInstrumentor().uninstrument()
 
@@ -361,6 +363,7 @@ def test_httpx_call_inside_span_is_child_and_propagates_traceparent(httpx_traced
 
     spans = {s.name: s for s in exporter.get_finished_spans()}
     client_span = next(s for n, s in spans.items() if n != "mcp/tools/search")
+    assert client_span.name == "POST /v1/rerank"
     assert client_span.parent.span_id == parent.get_span_context().span_id
     assert client_span.context.trace_id == parent.get_span_context().trace_id
     assert seen[0] is not None

@@ -73,6 +73,22 @@ def _build_sampler():
     return _DropOrphanClientSpans()
 
 
+def _name_http_span(span, request) -> None:
+    """httpx request hook: rename the client span "GET" -> "GET /collections/kb/exists".
+
+    The instrumentation names spans by HTTP method only, so a search trace shows a wall of
+    identical "GET"/"POST" rows (Qdrant, LiteLLM embedding/rerank, ...). Method + path makes
+    them distinguishable. Never lets a naming problem affect the actual request.
+    """
+    try:
+        method = (
+            request.method.decode() if isinstance(request.method, bytes) else str(request.method)
+        )
+        span.update_name(f"{method} {request.url.path}")
+    except Exception:  # noqa: BLE001 — tracing must never break the call
+        pass
+
+
 def init_tracing() -> None:
     from rag_api.config.settings import get_settings
 
@@ -103,7 +119,11 @@ def init_tracing() -> None:
     set_global_textmap(TraceContextTextMapPropagator())
     # Outbound httpx calls (embedding / rerank / LLM via LiteLLM) become child spans of the
     # active span and carry a `traceparent` header, so downstream services can join the trace.
-    HTTPXClientInstrumentor().instrument(tracer_provider=provider)
+    HTTPXClientInstrumentor().instrument(
+        tracer_provider=provider,
+        request_hook=_name_http_span,
+        async_request_hook=_name_http_span,
+    )
     logger.info(
         "Tracing initialized OK: service=%s endpoint=%s/api/public/otel/v1/traces",
         cfg.service_name,
